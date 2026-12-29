@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -223,6 +224,16 @@ class MainActivity : FlutterActivity() {
                     userManuallyDisconnected = true
                     disconnectAndStopHidService()
                     result.success(buildFallbackStatusMap(HidForegroundService.STATUS_NOT_REGISTERED))
+                }
+
+                "shareApp" -> {
+                    shareApplication()
+                    result.success(true)
+                }
+
+                "openPlayStore" -> {
+                    openPlayStoreListing()
+                    result.success(true)
                 }
 
                 else -> result.notImplemented()
@@ -471,6 +482,45 @@ class MainActivity : FlutterActivity() {
             "isRegistered" to false,
             "pairedDevices" to getBondedDevicesFallback()
         )
+    }
+
+    private fun shareApplication() {
+        val playStoreUrl = "https://play.google.com/store/apps/details?id=$packageName"
+        val shareMessage = "¡Convierte tu celular en un mando Bluetooth multimando (P1–P6) con EduPlay Pad!\n\n" +
+            "Ideal para jugar en proyectores, TV Box y PC sin cables ni latencia.\n\n" +
+            "Descárgala gratis en Google Play:\n$playStoreUrl"
+        try {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "EduPlay Pad — Mando Bluetooth HID")
+                putExtra(Intent.EXTRA_TEXT, shareMessage)
+            }
+            startActivity(Intent.createChooser(shareIntent, "Compartir EduPlay Pad"))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun openPlayStoreListing() {
+        try {
+            val marketIntent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse("market://details?id=$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(marketIntent)
+        } catch (_: Exception) {
+            try {
+                val webIntent = Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://play.google.com/store/apps/details?id=$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(webIntent)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun notifyConnectionStateChanged() {

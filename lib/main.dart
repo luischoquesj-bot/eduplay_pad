@@ -3,6 +3,31 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:google_mobile_ads/google_mobile_ads.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// Configuracion centralizada de anuncios Google AdMob de produccion para EduPlay Pad.
+class AdHelper {
+  static const bool useTestAds = false;
+
+  // IDs de prueba oficiales de Google AdMob (Android)
+  static const String _testBannerAdUnitId =
+      'ca-app-pub-3940256099942544/6300978111';
+  static const String _testAppOpenAdUnitId =
+      'ca-app-pub-3940256099942544/9257395921';
+
+  // IDs reales creados en AdMob para EduPlay Pad
+  static const String _prodBannerAdUnitId =
+      'ca-app-pub-5757952954927539/1047108181';
+  static const String _prodAppOpenAdUnitId =
+      'ca-app-pub-5757952954927539/4483790314';
+
+  static String get bannerAdUnitId =>
+      useTestAds ? _testBannerAdUnitId : _prodBannerAdUnitId;
+
+  static String get appOpenAdUnitId =>
+      useTestAds ? _testAppOpenAdUnitId : _prodAppOpenAdUnitId;
+}
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -11,6 +36,11 @@ void main() async {
     DeviceOrientation.landscapeLeft,
     DeviceOrientation.landscapeRight,
   ]);
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      await MobileAds.instance.initialize();
+    } catch (_) {}
+  }
   runApp(const GamePadX7App());
 }
 
@@ -325,7 +355,7 @@ class GamePadScreen extends StatefulWidget {
 }
 
 class _GamePadScreenState extends State<GamePadScreen>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, TickerProviderStateMixin {
   static const MethodChannel _hidChannel = MethodChannel('com.eduplay.pad/hid');
 
   int _selectedPlayer = 1;
@@ -338,15 +368,43 @@ class _GamePadScreenState extends State<GamePadScreen>
   List<Map<String, String>> _pairedDevices = [];
   Timer? _statusTimer;
 
-  /// Estado de Pausa con efecto de parpadeo en rojo para el boton superior
+  // --- Google AdMob: Banner inferior y App Open Ad (cada 8 aperturas/regresos) ---
+  static const String _prefAppOpenCount = 'eduplay_ad_open_count';
+  static const String _prefRatingOpenCount = 'eduplay_rating_open_count';
+  static const String _prefHasRatedApp = 'eduplay_has_rated_app';
+
+  /// Estado de Pausa con efecto de parpadeo en rojo para el boton central PAUSE
   bool _isPaused = false;
   bool _pauseBlinkOn = false;
   Timer? _pauseBlinkTimer;
 
-  /// Si es false (por defecto), el segundo boton superior envia SELECT y activa
-  /// el indicador "EN PAUSA" parpadeando en rojo. Si una consola (ej. N64 Mario Kart
-  /// o juego Flutter) requiere un boton extra adicional, puede conmutarse a Z-N64.
-  bool _useTopAuxAsExtraZ = false;
+  /// Animaciones interactivas de P1..P6, MODO, Privacidad, Compartir y pulso BT
+  late final AnimationController _playerBurstController;
+  late final AnimationController _btPulseController;
+  Color _playerBurstColor = const Color(0xFF38BDF8);
+  int _playerBurstNumber = 1;
+  bool _modePulse = false;
+  double _modeIconTurns = 0.0;
+  bool _shieldPressed = false;
+  bool _mappingPressed = false;
+  bool _sharePressed = false;
+  Timer? _modePulseTimer;
+  Timer? _shieldPulseTimer;
+  Timer? _mappingPulseTimer;
+  Timer? _sharePulseTimer;
+
+  BannerAd? _bannerAd;
+  bool _isBannerLoaded = false;
+  bool _isLoadingBanner = false;
+  Timer? _bannerRetryTimer;
+
+  AppOpenAd? _appOpenAd;
+  DateTime? _appOpenLoadTime;
+  bool _isLoadingAppOpenAd = false;
+  bool _isShowingAppOpenAd = false;
+  bool _pendingShowAppOpenAd = false;
+  bool _wasInBackground = false;
+  bool _pendingShowRatingDialog = false;
 
   /// Multitouch real: asocia cada pointerId activo con las teclas HID que presiona
   final Map<int, Set<int>> _pointerActiveKeys = {};
@@ -371,8 +429,17 @@ class _GamePadScreenState extends State<GamePadScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _playerBurstController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1000),
+    );
+    _btPulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 900),
+    )..repeat(reverse: true);
     _hidChannel.setMethodCallHandler(_handleNativeCallback);
     _initializeBluetoothHid();
+    _initAdsAndEngagement();
     _statusTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       _refreshConnectedDevice();
     });
@@ -383,6 +450,15 @@ class _GamePadScreenState extends State<GamePadScreen>
     WidgetsBinding.instance.removeObserver(this);
     _statusTimer?.cancel();
     _pauseBlinkTimer?.cancel();
+    _modePulseTimer?.cancel();
+    _shieldPulseTimer?.cancel();
+    _mappingPulseTimer?.cancel();
+    _sharePulseTimer?.cancel();
+    _bannerRetryTimer?.cancel();
+    _playerBurstController.dispose();
+    _btPulseController.dispose();
+    _bannerAd?.dispose();
+    _appOpenAd?.dispose();
     super.dispose();
   }
 
@@ -408,13 +484,209 @@ class _GamePadScreenState extends State<GamePadScreen>
     });
   }
 
+  bool get _isAndroidMobile =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  Future<void> _initAdsAndEngagement() async {
+    if (_isAndroidMobile) {
+      _loadBannerAd();
+      _loadAppOpenAd();
+    }
+    await _handleAppLaunchCounters();
+  }
+
+  void _scheduleBannerRetry() {
+    if (!_isAndroidMobile || !mounted) return;
+    _bannerRetryTimer?.cancel();
+    _bannerRetryTimer = Timer(const Duration(seconds: 10), () {
+      if (!mounted || _isBannerLoaded) return;
+      _loadBannerAd();
+    });
+  }
+
+  void _loadBannerAd() {
+    if (!_isAndroidMobile || _isLoadingBanner) return;
+    _isLoadingBanner = true;
+    _bannerRetryTimer?.cancel();
+    try {
+      final banner = BannerAd(
+        adUnitId: AdHelper.bannerAdUnitId,
+        size: AdSize.banner,
+        request: const AdRequest(),
+        listener: BannerAdListener(
+          onAdLoaded: (ad) {
+            _isLoadingBanner = false;
+            _bannerRetryTimer?.cancel();
+            if (!mounted) {
+              ad.dispose();
+              return;
+            }
+            final previous = _bannerAd;
+            setState(() {
+              _bannerAd = ad as BannerAd;
+              _isBannerLoaded = true;
+            });
+            if (previous != null && previous != ad) {
+              previous.dispose();
+            }
+          },
+          onAdFailedToLoad: (ad, error) {
+            _isLoadingBanner = false;
+            ad.dispose();
+            if (mounted) {
+              setState(() {
+                _bannerAd = null;
+                _isBannerLoaded = false;
+              });
+              _scheduleBannerRetry();
+            }
+          },
+        ),
+      );
+      banner.load();
+    } catch (_) {
+      _isLoadingBanner = false;
+      _scheduleBannerRetry();
+    }
+  }
+
+  void _loadAppOpenAd() {
+    if (!_isAndroidMobile || _isLoadingAppOpenAd) return;
+    _isLoadingAppOpenAd = true;
+    try {
+      AppOpenAd.load(
+        adUnitId: AdHelper.appOpenAdUnitId,
+        request: const AdRequest(),
+        adLoadCallback: AppOpenAdLoadCallback(
+          onAdLoaded: (ad) {
+            _isLoadingAppOpenAd = false;
+            _appOpenAd = ad;
+            _appOpenLoadTime = DateTime.now();
+            if (_pendingShowAppOpenAd && mounted) {
+              _pendingShowAppOpenAd = false;
+              _showAppOpenAdIfAvailable();
+            }
+          },
+          onAdFailedToLoad: (error) {
+            _isLoadingAppOpenAd = false;
+            _pendingShowAppOpenAd = false;
+          },
+        ),
+      );
+    } catch (_) {
+      _isLoadingAppOpenAd = false;
+      _pendingShowAppOpenAd = false;
+    }
+  }
+
+  bool get _isAppOpenAdValid {
+    if (_appOpenAd == null || _appOpenLoadTime == null) return false;
+    return DateTime.now().difference(_appOpenLoadTime!) <
+        const Duration(hours: 4);
+  }
+
+  void _showAppOpenAdIfAvailable() {
+    if (!_isAndroidMobile || _isShowingAppOpenAd) return;
+    if (!_isAppOpenAdValid) {
+      _appOpenAd?.dispose();
+      _appOpenAd = null;
+      _pendingShowAppOpenAd = true;
+      _loadAppOpenAd();
+      return;
+    }
+    final ad = _appOpenAd!;
+    _appOpenAd = null;
+    _isShowingAppOpenAd = true;
+    ad.fullScreenContentCallback = FullScreenContentCallback(
+      onAdDismissedFullScreenContent: (ad) {
+        _isShowingAppOpenAd = false;
+        ad.dispose();
+        _loadAppOpenAd();
+        if (_pendingShowRatingDialog && mounted) {
+          _pendingShowRatingDialog = false;
+          _showRateAppDialog();
+        }
+      },
+      onAdFailedToShowFullScreenContent: (ad, error) {
+        _isShowingAppOpenAd = false;
+        ad.dispose();
+        _loadAppOpenAd();
+        if (_pendingShowRatingDialog && mounted) {
+          _pendingShowRatingDialog = false;
+          _showRateAppDialog();
+        }
+      },
+    );
+    try {
+      ad.show();
+    } catch (_) {
+      _isShowingAppOpenAd = false;
+      ad.dispose();
+      _loadAppOpenAd();
+    }
+  }
+
+  Future<void> _handleAppLaunchCounters() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+
+      // 1) Contador de App Open Ad: se muestra cada 10 aperturas o regresos a la app
+      final openCount = (prefs.getInt(_prefAppOpenCount) ?? 0) + 1;
+      await prefs.setInt(_prefAppOpenCount, openCount);
+      if (openCount % 10 == 0) {
+        _showAppOpenAdIfAvailable();
+      }
+
+      // 2) Contador de Calificacion: cada 4 aperturas hasta que el usuario califique
+      final hasRated = prefs.getBool(_prefHasRatedApp) ?? false;
+      if (!hasRated) {
+        final ratingCount = (prefs.getInt(_prefRatingOpenCount) ?? 0) + 1;
+        await prefs.setInt(_prefRatingOpenCount, ratingCount);
+        if (ratingCount % 4 == 0) {
+          Future.delayed(const Duration(milliseconds: 1200), () {
+            if (!mounted) return;
+            if (_isShowingAppOpenAd) {
+              _pendingShowRatingDialog = true;
+            } else {
+              _showRateAppDialog();
+            }
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _handleAppReturnFromBackground() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final openCount = (prefs.getInt(_prefAppOpenCount) ?? 0) + 1;
+      await prefs.setInt(_prefAppOpenCount, openCount);
+      if (openCount % 10 == 0) {
+        _showAppOpenAdIfAvailable();
+      }
+    } catch (_) {}
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
       _refreshConnectedDevice();
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
+      if (_isAndroidMobile && !_isBannerLoaded && !_isLoadingBanner) {
+        _loadBannerAd();
+      }
+      if (_wasInBackground && !_isShowingAppOpenAd) {
+        _wasInBackground = false;
+        _handleAppReturnFromBackground();
+      }
+    } else if (state == AppLifecycleState.paused) {
+      if (!_isShowingAppOpenAd) {
+        _wasInBackground = true;
+      }
+      if (_pointerActiveKeys.isNotEmpty || _buttonActivePointers.isNotEmpty) {
+        _clearAllInputs();
+      }
+    } else if (state == AppLifecycleState.inactive) {
       // No se envia ningun comando de desconexion ni cierre Bluetooth al minimizar o pausar la app;
       // unicamente se liberan los punteros tactiles locales si quedaba algun boton presionado.
       if (_pointerActiveKeys.isNotEmpty || _buttonActivePointers.isNotEmpty) {
@@ -615,24 +887,38 @@ class _GamePadScreenState extends State<GamePadScreen>
   }
 
   void _switchPlayer(int newPlayer) {
-    if (_selectedPlayer == newPlayer) return;
-    HapticFeedback.lightImpact();
-    _clearAllInputs();
+    final isSame = _selectedPlayer == newPlayer;
+    HapticFeedback.mediumImpact();
+    if (!isSame) {
+      _clearAllInputs();
+    }
     setState(() {
       _selectedPlayer = newPlayer;
+      _playerBurstColor = kPlayerMappings[newPlayer]!.accentColor;
+      _playerBurstNumber = newPlayer;
     });
+    _playerBurstController.forward(from: 0.0);
   }
 
   void _toggleLeftMode(LeftControlMode mode) {
     if (_leftMode == mode) return;
-    HapticFeedback.lightImpact();
+    HapticFeedback.mediumImpact();
     if (_leftZonePointerId != null) {
       _removePointer(_leftZonePointerId!);
       _leftZonePointerId = null;
     }
+    _modePulseTimer?.cancel();
     setState(() {
       _joystickNormalizedOffset = Offset.zero;
       _leftMode = mode;
+      _modePulse = true;
+      _modeIconTurns += 0.5;
+    });
+    _modePulseTimer = Timer(const Duration(milliseconds: 260), () {
+      if (!mounted) return;
+      setState(() {
+        _modePulse = false;
+      });
     });
   }
 
@@ -659,12 +945,12 @@ class _GamePadScreenState extends State<GamePadScreen>
     showDialog(
       context: context,
       builder: (ctx) {
-        final accent = _currentMap.accentColor;
         return AlertDialog(
-          backgroundColor: const Color(0xFF222227),
+          backgroundColor: const Color(0xFFE5E7EB),
+          surfaceTintColor: const Color(0xFFE5E7EB),
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
-            side: BorderSide(color: accent.withValues(alpha: 0.4), width: 1.2),
+            side: const BorderSide(color: Color(0xFF94A3B8), width: 1.3),
           ),
           title: Row(
             children: [
@@ -673,14 +959,18 @@ class _GamePadScreenState extends State<GamePadScreen>
                     ? Icons.bluetooth_connected
                     : Icons.bluetooth_searching,
                 color: _connectedDeviceName != null
-                    ? const Color(0xFF4ADE80)
-                    : accent,
+                    ? const Color(0xFF16A34A)
+                    : const Color(0xFF2563EB),
               ),
               const SizedBox(width: 10),
               const Expanded(
                 child: Text(
                   'Bluetooth 5.0 HID - EduPlay Pad',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFF111827),
+                  ),
                 ),
               ),
             ],
@@ -695,9 +985,9 @@ class _GamePadScreenState extends State<GamePadScreen>
                   Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: const Color(0xFF18181C),
+                      color: const Color(0xFFF8FAFC),
                       borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: Colors.white12),
+                      border: Border.all(color: const Color(0xFFCBD5E1)),
                     ),
                     child: Row(
                       children: [
@@ -707,8 +997,8 @@ class _GamePadScreenState extends State<GamePadScreen>
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
                             color: _connectedDeviceName != null
-                                ? const Color(0xFF4ADE80)
-                                : Colors.amber,
+                                ? const Color(0xFF16A34A)
+                                : const Color(0xFFD97706),
                           ),
                         ),
                         const SizedBox(width: 10),
@@ -717,11 +1007,12 @@ class _GamePadScreenState extends State<GamePadScreen>
                             _connectedDeviceName != null
                                 ? 'Conectado a: $_connectedDeviceName'
                                 : (_isHidRegistered
-                                      ? 'HID activo (esperando host / proyector)'
+                                      ? 'HID activo (esperando conexión del dispositivo)'
                                       : 'Servicio HID desconectado'),
                             style: const TextStyle(
                               fontSize: 13,
-                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF1F2937),
                             ),
                           ),
                         ),
@@ -733,8 +1024,8 @@ class _GamePadScreenState extends State<GamePadScreen>
                     'Dispositivos vinculados (toca para conectar):',
                     style: TextStyle(
                       fontSize: 12,
-                      color: Colors.white70,
-                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF374151),
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
                   const SizedBox(height: 6),
@@ -742,8 +1033,11 @@ class _GamePadScreenState extends State<GamePadScreen>
                     const Padding(
                       padding: EdgeInsets.symmetric(vertical: 8),
                       child: Text(
-                        'No se encontraron dispositivos vinculados. Activa la visibilidad y vincula "EduPlay Pad" desde el proyector Magcubic X7.',
-                        style: TextStyle(fontSize: 12, color: Colors.white54),
+                        'No se encontraron dispositivos vinculados. Activa la visibilidad y vincula "EduPlay Pad" desde el Bluetooth de tu dispositivo (proyector, PC, TV Box o consola).',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFF4B5563),
+                        ),
                       ),
                     )
                   else
@@ -755,27 +1049,29 @@ class _GamePadScreenState extends State<GamePadScreen>
                         ),
                         leading: const Icon(
                           Icons.tv,
-                          color: Colors.white70,
+                          color: Color(0xFF334155),
                           size: 20,
                         ),
                         title: Text(
                           dev['name'] ?? 'Dispositivo',
                           style: const TextStyle(
                             fontSize: 13,
-                            fontWeight: FontWeight.w600,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF111827),
                           ),
                         ),
                         subtitle: Text(
                           dev['address'] ?? '',
                           style: const TextStyle(
                             fontSize: 11,
-                            color: Colors.white38,
+                            color: Color(0xFF6B7280),
                           ),
                         ),
                         trailing: ElevatedButton(
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: accent.withValues(alpha: 0.2),
-                            foregroundColor: accent,
+                            backgroundColor: const Color(0xFF1D4ED8),
+                            foregroundColor: Colors.white,
+                            elevation: 0,
                             padding: const EdgeInsets.symmetric(horizontal: 12),
                           ),
                           onPressed: () async {
@@ -800,26 +1096,41 @@ class _GamePadScreenState extends State<GamePadScreen>
           actions: [
             TextButton.icon(
               style: TextButton.styleFrom(
-                foregroundColor: const Color(0xFFEF4444),
+                foregroundColor: const Color(0xFFDC2626),
               ),
               onPressed: () {
                 Navigator.of(ctx).pop();
                 _disconnectBluetoothHid();
               },
               icon: const Icon(Icons.bluetooth_disabled, size: 18),
-              label: const Text('Desconectar BT'),
+              label: const Text(
+                'Desconectar BT',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
             TextButton.icon(
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF1D4ED8),
+              ),
               onPressed: () {
                 Navigator.of(ctx).pop();
                 _initializeBluetoothHid(makeDiscoverable: true);
               },
               icon: const Icon(Icons.wifi_tethering, size: 18),
-              label: const Text('Hacer Visible (300s)'),
+              label: const Text(
+                'Hacer Visible (300s)',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
             TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF374151),
+              ),
               onPressed: () => Navigator.of(ctx).pop(),
-              child: const Text('Cerrar'),
+              child: const Text(
+                'Cerrar',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
             ),
           ],
         );
@@ -994,6 +1305,91 @@ class _GamePadScreenState extends State<GamePadScreen>
             final centerColumnWidth =
                 screenW - (sideColumnWidth * 2) - (horizontalPad * 2);
 
+            // Desplazamiento simetrico minimo (14-16 dp arriba y hacia afuera)
+            // para garantizar despeje >= 12-15 dp alrededor del BannerAd (320x50),
+            // >= 10 dp bajo los gatillos y >= 8 dp respecto a los bordes laterales.
+            final shoulderBtnHeight = (shoulderRowHeight * 0.88).clamp(
+              44.0,
+              74.0,
+            );
+            final shoulderBottomPad =
+                (shoulderRowHeight - shoulderBtnHeight) / 2.0;
+            final availableBelowShoulder = math.max(
+              0.0,
+              bodyHeight - shoulderRowHeight,
+            );
+            final minTopInExpanded = math.max(0.0, 10.0 - shoulderBottomPad);
+            final baseUpShift = (bodyHeight * 0.045).clamp(14.0, 16.0);
+            final baseOutwardShift = (screenW * 0.018).clamp(14.0, 16.0);
+            final minEdgeInCol = 8.0 - horizontalPad;
+
+            // Posicion bloque izquierdo (D-Pad / Joystick) centrado bajo LT y LB
+            final shoulderOuterAlignOffset = horizontalPad - (screenW * 0.02);
+            final shoulderBtnWidth = (sideColumnWidth * 0.45).clamp(
+              80.0,
+              175.0,
+            );
+            final shoulderInnerGap = (sideColumnWidth * 0.04).clamp(8.0, 18.0);
+            final shoulderGroupWidth =
+                (shoulderBtnWidth * 2.0) + shoulderInnerGap;
+            final leftShoulderCenterInCol =
+                -shoulderOuterAlignOffset + (shoulderGroupWidth / 2.0);
+
+            final leftCenteredTop = math.max(
+              0.0,
+              (availableBelowShoulder - mainControlDiameter) / 2.0,
+            );
+            final leftTopInExpanded = math.max(
+              minTopInExpanded,
+              leftCenteredTop - baseUpShift,
+            );
+            double leftInCol = math.max(
+              minEdgeInCol,
+              leftShoulderCenterInCol - (mainControlDiameter / 2.0),
+            );
+
+            // Desplazamiento ligero del BannerAd (320x50) hacia la derecha para
+            // equilibrar el espacio y acercar el D-Pad al centro de LT y LB
+            const double bannerW = 320.0;
+            const double bannerH = 50.0;
+            const double minBannerClearance = 14.0;
+            final bannerShiftRight = (screenW * 0.018).clamp(12.0, 18.0);
+            final bannerLeftX = ((screenW - bannerW) / 2.0) + bannerShiftRight;
+            final bannerTopY = screenH - bannerH;
+            final leftRadius = mainControlDiameter / 2.0;
+            final leftCenterY =
+                topBarHeight +
+                shoulderRowHeight +
+                leftTopInExpanded +
+                leftRadius;
+            final leftDy = math.max(0.0, bannerTopY - leftCenterY);
+            final requiredLeftDist = leftRadius + minBannerClearance;
+            if (leftDy < requiredLeftDist) {
+              final requiredDx = math.sqrt(
+                requiredLeftDist * requiredLeftDist - leftDy * leftDy,
+              );
+              final maxAllowedLeftInCol =
+                  (bannerLeftX - requiredDx) - horizontalPad - leftRadius;
+              if (leftInCol > maxAllowedLeftInCol) {
+                leftInCol = math.max(minEdgeInCol, maxAllowedLeftInCol);
+              }
+            }
+
+            // Posicion bloque derecho (Rombo Y/X/B/A) simetrico
+            final rightCenteredTop = math.max(
+              0.0,
+              (availableBelowShoulder - actionDiamondSize) / 2.0,
+            );
+            final rightTopInExpanded = math.max(
+              minTopInExpanded,
+              rightCenteredTop - baseUpShift,
+            );
+            final rightCenteredX = (sideColumnWidth - actionDiamondSize) / 2.0;
+            final rightInCol = math.max(
+              minEdgeInCol,
+              rightCenteredX - baseOutwardShift,
+            );
+
             return Container(
               width: screenW,
               height: screenH,
@@ -1008,99 +1404,222 @@ class _GamePadScreenState extends State<GamePadScreen>
                   ],
                 ),
               ),
-              child: Column(
+              child: Stack(
                 children: [
-                  // ===========================================================
-                  // BARRA SUPERIOR RESPONSIVA
-                  // ===========================================================
-                  SizedBox(
-                    width: screenW,
-                    height: topBarHeight,
-                    child: _buildTopBar(screenW, topBarHeight),
+                  Column(
+                    children: [
+                      // =======================================================
+                      // BARRA SUPERIOR RESPONSIVA
+                      // =======================================================
+                      SizedBox(
+                        width: screenW,
+                        height: topBarHeight,
+                        child: _buildTopBar(screenW, topBarHeight),
+                      ),
+
+                      // =======================================================
+                      // CUERPO PRINCIPAL DEL MANDO (IZQUIERDA | CENTRO | DERECHA)
+                      // =======================================================
+                      Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: horizontalPad,
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              // -----------------------------------------------
+                              // LADO IZQUIERDO: LT + LB ARRIBA, D-PAD O JOYSTICK DEBAJO
+                              // -----------------------------------------------
+                              SizedBox(
+                                width: sideColumnWidth,
+                                child: Column(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    SizedBox(
+                                      height: shoulderRowHeight,
+                                      child: _buildShoulderRow(
+                                        leftSide: true,
+                                        width: sideColumnWidth,
+                                        height: shoulderRowHeight,
+                                        outerAlignOffset:
+                                            horizontalPad - (screenW * 0.02),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Stack(
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          Positioned(
+                                            left: leftInCol,
+                                            top: leftTopInExpanded,
+                                            child:
+                                                _leftMode ==
+                                                    LeftControlMode.dpad
+                                                ? _buildLargeCircularDPad(
+                                                    mainControlDiameter,
+                                                  )
+                                                : _buildLargeAnalogJoystick(
+                                                    mainControlDiameter,
+                                                  ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+
+                              // -----------------------------------------------
+                              // PANEL CENTRAL (ESTILO CONSOLA + ACCESO RAPIDO)
+                              // -----------------------------------------------
+                              SizedBox(
+                                width: math.max(centerColumnWidth, 90.0),
+                                child: _buildCenterConsoleHub(
+                                  math.max(centerColumnWidth, 90.0),
+                                  bodyHeight,
+                                ),
+                              ),
+
+                              // -----------------------------------------------
+                              // LADO DERECHO: RT + RB ARRIBA, ROMBO GRANDE Y/X/B/A DEBAJO
+                              // (SIN JOYSTICK DERECHO)
+                              // -----------------------------------------------
+                              SizedBox(
+                                width: sideColumnWidth,
+                                child: Column(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    SizedBox(
+                                      height: shoulderRowHeight,
+                                      child: _buildShoulderRow(
+                                        leftSide: false,
+                                        width: sideColumnWidth,
+                                        height: shoulderRowHeight,
+                                        outerAlignOffset:
+                                            horizontalPad - (screenW * 0.02),
+                                      ),
+                                    ),
+                                    Expanded(
+                                      child: Stack(
+                                        clipBehavior: Clip.none,
+                                        children: [
+                                          Positioned(
+                                            right: rightInCol,
+                                            top: rightTopInExpanded,
+                                            child: _buildLargeActionDiamond(
+                                              actionDiamondSize,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
 
                   // ===========================================================
-                  // CUERPO PRINCIPAL DEL MANDO (IZQUIERDA | CENTRO | DERECHA)
+                  // EFECTO VISUAL DE ONDA / REPINTADO DE COLOR AL CAMBIAR P1..P6
                   // ===========================================================
-                  Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.symmetric(horizontal: horizontalPad),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          // ---------------------------------------------------
-                          // LADO IZQUIERDO: LT + LB ARRIBA, D-PAD O JOYSTICK DEBAJO
-                          // ---------------------------------------------------
-                          SizedBox(
-                            width: sideColumnWidth,
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                SizedBox(
-                                  height: shoulderRowHeight,
-                                  child: _buildShoulderRow(
-                                    leftSide: true,
-                                    width: sideColumnWidth,
-                                    height: shoulderRowHeight,
-                                  ),
+                  AnimatedBuilder(
+                    animation: _playerBurstController,
+                    builder: (context, _) {
+                      final t = _playerBurstController.value;
+                      if (t <= 0.0 || t >= 1.0) {
+                        return const SizedBox.shrink();
+                      }
+                      final washOpacity =
+                          math.sin(t * math.pi) * 0.24 * (1.0 - t * 0.35);
+                      return IgnorePointer(
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child: Container(
+                                color: _playerBurstColor.withValues(
+                                  alpha: washOpacity,
                                 ),
-                                Expanded(
-                                  child: Center(
-                                    child: _leftMode == LeftControlMode.dpad
-                                        ? _buildLargeCircularDPad(
-                                            mainControlDiameter,
-                                          )
-                                        : _buildLargeAnalogJoystick(
-                                            mainControlDiameter,
+                              ),
+                            ),
+                            Positioned.fill(
+                              child: CustomPaint(
+                                painter: _PlayerShockwavePainter(
+                                  progress: t,
+                                  color: _playerBurstColor,
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              top: topBarHeight + (bodyHeight * 0.19),
+                              left: 0,
+                              right: 0,
+                              child: Center(
+                                child: Opacity(
+                                  opacity: (1.0 - t).clamp(0.0, 1.0),
+                                  child: Transform.scale(
+                                    scale:
+                                        0.85 + (0.28 * math.sin(t * math.pi)),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 18,
+                                        vertical: 7,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: _playerBurstColor.withValues(
+                                          alpha: 0.80,
+                                        ),
+                                        borderRadius: BorderRadius.circular(22),
+                                        border: Border.all(
+                                          color: _playerBurstColor,
+                                          width: 1.8,
+                                        ),
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: _playerBurstColor.withValues(
+                                              alpha: 0.65,
+                                            ),
+                                            blurRadius: 18,
+                                            spreadRadius: 1.5,
                                           ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-
-                          // ---------------------------------------------------
-                          // PANEL CENTRAL (ESTILO CONSOLA + ACCESO RAPIDO)
-                          // ---------------------------------------------------
-                          SizedBox(
-                            width: math.max(centerColumnWidth, 90.0),
-                            child: _buildCenterConsoleHub(
-                              math.max(centerColumnWidth, 90.0),
-                              bodyHeight,
-                            ),
-                          ),
-
-                          // ---------------------------------------------------
-                          // LADO DERECHO: RT + RB ARRIBA, ROMBO GRANDE Y/X/B/A DEBAJO
-                          // (SIN JOYSTICK DERECHO)
-                          // ---------------------------------------------------
-                          SizedBox(
-                            width: sideColumnWidth,
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                SizedBox(
-                                  height: shoulderRowHeight,
-                                  child: _buildShoulderRow(
-                                    leftSide: false,
-                                    width: sideColumnWidth,
-                                    height: shoulderRowHeight,
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Center(
-                                    child: _buildLargeActionDiamond(
-                                      actionDiamondSize,
+                                        ],
+                                      ),
+                                      child: Text(
+                                        'JUGADOR $_playerBurstNumber',
+                                        style: const TextStyle(
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w900,
+                                          color: Colors.white,
+                                          letterSpacing: 1.4,
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ],
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
+
+                  // ===========================================================
+                  // BANNER PUBLICITARIO AL RAZ INFERIOR CENTRADO (SIN MOVER CONTROLES)
+                  // Solo se muestra si esta cargado; si no hay internet, no ocupa espacio ni muestra placeholder
+                  // ===========================================================
+                  if (_isBannerLoaded && _bannerAd != null)
+                    Positioned(
+                      left: bannerLeftX,
+                      bottom: screenH * 0.0,
+                      child: _buildBottomAdBanner(screenW, screenH),
+                    ),
                 ],
               ),
             );
@@ -1148,23 +1667,49 @@ class _GamePadScreenState extends State<GamePadScreen>
                   final pColor = kPlayerMappings[p]!.accentColor;
                   return Listener(
                     onPointerDown: (_) => _switchPlayer(p),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 120),
-                      margin: const EdgeInsets.symmetric(horizontal: 2.5),
-                      padding: EdgeInsets.symmetric(
-                        horizontal: compact ? 9 : 13,
-                        vertical: barH * 0.14,
-                      ),
-                      decoration: BoxDecoration(
-                        color: isSelected
-                            ? pColor.withValues(alpha: 0.22)
-                            : const Color(0xFF2A2A30),
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(
-                          color: isSelected ? pColor : Colors.white12,
-                          width: 1.4,
-                        ),
-                      ),
+                    child: AnimatedBuilder(
+                      animation: _playerBurstController,
+                      builder: (context, child) {
+                        final t = _playerBurstController.value;
+                        final isAnimatingThis =
+                            _playerBurstNumber == p && t > 0.0 && t < 1.0;
+                        final pulse = isAnimatingThis
+                            ? math.sin(t * math.pi)
+                            : 0.0;
+                        return Transform.scale(
+                          scale: 1.0 + (0.14 * pulse),
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 120),
+                            margin: const EdgeInsets.symmetric(horizontal: 2.5),
+                            padding: EdgeInsets.symmetric(
+                              horizontal: compact ? 9 : 13,
+                              vertical: barH * 0.14,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? pColor.withValues(alpha: 0.22)
+                                  : const Color(0xFF2A2A30),
+                              borderRadius: BorderRadius.circular(9),
+                              border: Border.all(
+                                color: isSelected ? pColor : Colors.white12,
+                                width: 1.4,
+                              ),
+                              boxShadow: isAnimatingThis
+                                  ? [
+                                      BoxShadow(
+                                        color: pColor.withValues(
+                                          alpha: 0.65 * pulse,
+                                        ),
+                                        blurRadius: 12 * pulse,
+                                        spreadRadius: 1.5 * pulse,
+                                      ),
+                                    ]
+                                  : null,
+                            ),
+                            child: child,
+                          ),
+                        );
+                      },
                       child: Text(
                         'P$p',
                         style: TextStyle(
@@ -1215,7 +1760,7 @@ class _GamePadScreenState extends State<GamePadScreen>
 
               SizedBox(width: screenW * 0.025),
 
-              // 3. Botones superiores independientes: COIN + SELECT (con opcion de GP_X7 o indicador EN PAUSA parpadeante)
+              // 3. Botones superiores independientes: COIN + Privacidad + Mapeo P1..P6 + Compartir App
               Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -1224,105 +1769,123 @@ class _GamePadScreenState extends State<GamePadScreen>
                     action: PadAction.coin,
                     label: 'COIN',
                     subLabel: _currentMap.labelFor(PadAction.coin),
-                    width: compact ? 68 : 84,
+                    width: compact ? 64 : 80,
                     height: barH * 0.68,
                     borderRadius: 9,
                     icon: Icons.monetization_on_outlined,
                   ),
-                  SizedBox(width: screenW * 0.012),
-                  _buildTopSelectPauseOrExtraButton(
-                    width: compact ? 82 : 106,
+                  SizedBox(width: screenW * 0.008),
+                  _buildPrivacyPolicyShieldButton(
+                    width: compact ? 38 : 44,
+                    height: barH * 0.68,
+                  ),
+                  SizedBox(width: screenW * 0.006),
+                  _buildMappingPromptButton(
+                    width: compact ? 38 : 44,
+                    height: barH * 0.68,
+                  ),
+                  SizedBox(width: screenW * 0.006),
+                  _buildShareAppButton(
+                    width: compact ? 38 : 44,
                     height: barH * 0.68,
                   ),
                 ],
               ),
 
-              // Separacion responsiva en porcentaje entre PAUSE y BT HID, moviendo BT HID ligeramente a la derecha
-              SizedBox(width: screenW * 0.045),
+              // Separacion responsiva en porcentaje entre botones de utilidad y BT HID
+              SizedBox(width: screenW * 0.022),
 
-              // 4. Boton de Estado Bluetooth + Diagnostico HID en tiempo real (tamano fijo proporcional)
+              // 4. Boton de Estado Bluetooth + Diagnostico HID en tiempo real (zoom sutil si esta desconectado)
               Padding(
                 padding: EdgeInsets.only(right: screenW * 0.008),
                 child: Listener(
                   onPointerDown: (_) => _showBluetoothDialog(),
-                  child: Container(
-                    width: (screenW * 0.11).clamp(72.0, 112.0),
-                    height: barH * 0.68,
-                    padding: EdgeInsets.symmetric(
-                      horizontal: compact ? 6 : 8,
-                      vertical: barH * 0.08,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _hidStatusCode == 'HID_OK'
-                          ? const Color(0xFF143824)
-                          : (_hidStatusCode == 'SEND_FAILED'
-                                ? const Color(0xFF3B1A1A)
-                                : const Color(0xFF2B2B32)),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: _hidStatusCode == 'HID_OK'
-                            ? const Color(0xFF4ADE80)
-                            : (_hidStatusCode == 'SEND_FAILED'
-                                  ? const Color(0xFFEF4444)
-                                  : Colors.white24),
-                        width: 1.2,
+                  child: AnimatedBuilder(
+                    animation: _btPulseController,
+                    builder: (context, child) {
+                      final isConnected = _hidStatusCode == 'HID_OK';
+                      final scale = isConnected
+                          ? 1.0
+                          : 1.0 +
+                                (0.065 *
+                                    Curves.easeInOut.transform(
+                                      _btPulseController.value,
+                                    ));
+                      return Transform.scale(scale: scale, child: child);
+                    },
+                    child: Container(
+                      width: (screenW * 0.11).clamp(72.0, 112.0),
+                      height: barH * 0.68,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? 6 : 8,
+                        vertical: barH * 0.08,
                       ),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          _connectedDeviceName != null
-                              ? Icons.bluetooth_connected
-                              : Icons.bluetooth,
-                          size: compact ? 15 : 17,
+                      decoration: BoxDecoration(
+                        color: _hidStatusCode == 'HID_OK'
+                            ? const Color(0xFF143824)
+                            : const Color(0xFF33181B),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
                           color: _hidStatusCode == 'HID_OK'
                               ? const Color(0xFF4ADE80)
-                              : (_hidStatusCode == 'SEND_FAILED'
-                                    ? const Color(0xFFEF4444)
-                                    : accent),
+                              : const Color(0xFFEF4444),
+                          width: 1.4,
                         ),
-                        const SizedBox(width: 5),
-                        Expanded(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _connectedDeviceName ?? 'BT HID',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: compact ? 10.0 : 11.0,
-                                  fontWeight: FontWeight.w800,
-                                  color: _connectedDeviceName != null
-                                      ? const Color(0xFF4ADE80)
-                                      : Colors.white,
-                                  height: 1.05,
-                                ),
-                              ),
-                              FittedBox(
-                                fit: BoxFit.scaleDown,
-                                alignment: Alignment.centerLeft,
-                                child: Text(
-                                  _hidStatusCode,
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            _connectedDeviceName != null
+                                ? Icons.bluetooth_connected
+                                : Icons.bluetooth,
+                            size: compact ? 15 : 17,
+                            color: _hidStatusCode == 'HID_OK'
+                                ? const Color(0xFF4ADE80)
+                                : const Color(0xFFF87171),
+                          ),
+                          const SizedBox(width: 5),
+                          Expanded(
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _connectedDeviceName ?? 'BT HID',
                                   maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: compact ? 7.5 : 8.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: _hidStatusCode == 'HID_OK'
-                                        ? const Color(0xFF86EFAC)
-                                        : (_hidStatusCode == 'NO_HOST'
-                                              ? const Color(0xFFFBBF24)
-                                              : const Color(0xFFFCA5A5)),
+                                    fontSize: compact ? 10.0 : 11.0,
+                                    fontWeight: FontWeight.w800,
+                                    color: _connectedDeviceName != null
+                                        ? const Color(0xFF4ADE80)
+                                        : Colors.white,
                                     height: 1.05,
                                   ),
                                 ),
-                              ),
-                            ],
+                                FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(
+                                    _hidStatusCode,
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      fontSize: compact ? 7.5 : 8.5,
+                                      fontWeight: FontWeight.w700,
+                                      color: _hidStatusCode == 'HID_OK'
+                                          ? const Color(0xFF86EFAC)
+                                          : (_hidStatusCode == 'NO_HOST'
+                                                ? const Color(0xFFFBBF24)
+                                                : const Color(0xFFFCA5A5)),
+                                      height: 1.05,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -1334,191 +1897,1014 @@ class _GamePadScreenState extends State<GamePadScreen>
     );
   }
 
-  Widget _buildTopSelectPauseOrExtraButton({
+  Widget _buildPrivacyPolicyShieldButton({
     required double width,
     required double height,
   }) {
     final accent = _currentMap.accentColor;
-    final action = _useTopAuxAsExtraZ ? PadAction.extraZ : PadAction.select;
-    final usageCode = _currentMap.codeFor(action);
-    final isPhysicallyPressed =
-        (_buttonActivePointers['top_aux']?.isNotEmpty ?? false);
 
-    // Estado visual cuando esta en modo Pausa (rojo parpadeante)
-    final isPauseActive = !_useTopAuxAsExtraZ && _isPaused;
-    final pauseRed = const Color(0xFFEF4444);
-
-    Color borderColor;
-    List<Color> gradientColors;
-
-    if (_useTopAuxAsExtraZ) {
-      borderColor = isPhysicallyPressed
-          ? const Color(0xFFA855F7)
-          : const Color(0xFF553C75);
-      gradientColors = isPhysicallyPressed
-          ? [
-              const Color(0xFFA855F7).withValues(alpha: 0.50),
-              const Color(0xFFA855F7).withValues(alpha: 0.25),
-            ]
-          : const [Color(0xFF382946), Color(0xFF281E32)];
-    } else if (isPauseActive) {
-      final glowColor = _pauseBlinkOn ? pauseRed : const Color(0xFF7F1D1D);
-      borderColor = glowColor;
-      gradientColors = _pauseBlinkOn
-          ? [
-              pauseRed.withValues(alpha: 0.60),
-              const Color(0xFF991B1B).withValues(alpha: 0.40),
-            ]
-          : const [Color(0xFF3B1D22), Color(0xFF221316)];
-    } else {
-      borderColor = isPhysicallyPressed ? accent : const Color(0xFF45454E);
-      gradientColors = isPhysicallyPressed
-          ? [accent.withValues(alpha: 0.42), accent.withValues(alpha: 0.22)]
-          : const [Color(0xFF35353C), Color(0xFF27272C)];
-    }
-
-    return Listener(
-      behavior: HitTestBehavior.opaque,
-      onPointerDown: (e) {
-        _buttonActivePointers.putIfAbsent('top_aux', () => {}).add(e.pointer);
-        if (!_useTopAuxAsExtraZ) {
-          _togglePauseIndicator();
-        }
-        _updatePointerKeys(e.pointer, {usageCode});
-      },
-      onPointerMove: (e) {
-        if (e.localPosition.dx >= -12 &&
-            e.localPosition.dx <= width + 12 &&
-            e.localPosition.dy >= -12 &&
-            e.localPosition.dy <= height + 12) {
-          _buttonActivePointers.putIfAbsent('top_aux', () => {}).add(e.pointer);
-          _updatePointerKeys(e.pointer, {usageCode}, haptic: false);
-        } else {
-          _buttonActivePointers['top_aux']?.remove(e.pointer);
-          _removePointer(e.pointer);
-        }
-      },
-      onPointerUp: (e) {
-        _buttonActivePointers['top_aux']?.remove(e.pointer);
-        _removePointer(e.pointer);
-      },
-      onPointerCancel: (e) {
-        _buttonActivePointers['top_aux']?.remove(e.pointer);
-        _removePointer(e.pointer);
-      },
-      child: GestureDetector(
-        onLongPress: () {
-          // Permite alternar manteniendo presionado si el juego requiere el boton extra Z (ej. N64 Mario Kart)
-          HapticFeedback.heavyImpact();
-          setState(() {
-            _useTopAuxAsExtraZ = !_useTopAuxAsExtraZ;
-            if (_useTopAuxAsExtraZ && _isPaused) {
-              _isPaused = false;
-              _pauseBlinkTimer?.cancel();
-            }
+    return Tooltip(
+      message: 'Política de Privacidad',
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) {
+          HapticFeedback.lightImpact();
+          _shieldPulseTimer?.cancel();
+          setState(() => _shieldPressed = true);
+          _shieldPulseTimer = Timer(const Duration(milliseconds: 170), () {
+            if (!mounted) return;
+            setState(() => _shieldPressed = false);
           });
+          _showPrivacyPolicyDialog();
         },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 60),
-          width: width,
-          height: height,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: gradientColors,
-            ),
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(
-              color: borderColor,
-              width: (isPauseActive || isPhysicallyPressed) ? 1.8 : 1.3,
-            ),
-            boxShadow: [
-              if (isPauseActive && _pauseBlinkOn)
-                BoxShadow(
-                  color: pauseRed.withValues(alpha: 0.65),
-                  blurRadius: 14,
-                  spreadRadius: 2,
-                )
-              else if (isPhysicallyPressed)
-                BoxShadow(
-                  color: accent.withValues(alpha: 0.35),
-                  blurRadius: 10,
-                  spreadRadius: 1,
-                )
-              else
-                const BoxShadow(
-                  color: Colors.black87,
-                  blurRadius: 6,
-                  offset: Offset(0, 3),
-                ),
-            ],
-          ),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    _useTopAuxAsExtraZ
-                        ? Icons.bolt_rounded
-                        : (isPauseActive
-                              ? Icons.pause_circle_filled
-                              : Icons.pause_rounded),
-                    size: height * 0.38,
-                    color: _useTopAuxAsExtraZ
-                        ? const Color(0xFFD8B4FE)
-                        : (isPauseActive
-                              ? (_pauseBlinkOn ? Colors.white : pauseRed)
-                              : Colors.white70),
-                  ),
-                  const SizedBox(width: 4),
-                  Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _useTopAuxAsExtraZ
-                            ? 'GP_X7'
-                            : (isPauseActive
-                                  ? (_pauseBlinkOn ? 'EN  PAUSA' : 'PAUSE')
-                                  : 'PAUSE'),
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          fontSize: (height * 0.28).clamp(10.0, 15.0),
-                          fontWeight: FontWeight.w800,
-                          color: _useTopAuxAsExtraZ
-                              ? Colors.white
-                              : (isPauseActive
-                                    ? (_pauseBlinkOn ? Colors.white : pauseRed)
-                                    : Colors.white),
-                          letterSpacing: (isPauseActive && _pauseBlinkOn)
-                              ? 1.0
-                              : 0.5,
-                          height: 1.05,
-                        ),
+        child: AnimatedScale(
+          scale: _shieldPressed ? 0.85 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutBack,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            width: width,
+            height: height,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: _shieldPressed
+                    ? [
+                        accent.withValues(alpha: 0.45),
+                        accent.withValues(alpha: 0.22),
+                      ]
+                    : const [Color(0xFF35353C), Color(0xFF27272C)],
+              ),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: _shieldPressed ? accent : accent.withValues(alpha: 0.45),
+                width: _shieldPressed ? 1.8 : 1.3,
+              ),
+              boxShadow: _shieldPressed
+                  ? [
+                      BoxShadow(
+                        color: accent.withValues(alpha: 0.55),
+                        blurRadius: 12,
+                        spreadRadius: 1,
                       ),
-                      if (!isPauseActive || !_pauseBlinkOn)
+                    ]
+                  : const [
+                      BoxShadow(
+                        color: Colors.black87,
+                        blurRadius: 6,
+                        offset: Offset(0, 3),
+                      ),
+                    ],
+            ),
+            child: Center(
+              child: Icon(
+                Icons.verified_user_rounded,
+                size: (height * 0.56).clamp(18.0, 24.0),
+                color: _shieldPressed ? Colors.white : accent,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMappingPromptButton({
+    required double width,
+    required double height,
+  }) {
+    final accent = _currentMap.accentColor;
+
+    return Tooltip(
+      message: 'Mapeo P1–P6 para proyectos',
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) {
+          HapticFeedback.lightImpact();
+          _mappingPulseTimer?.cancel();
+          setState(() => _mappingPressed = true);
+          _mappingPulseTimer = Timer(const Duration(milliseconds: 170), () {
+            if (!mounted) return;
+            setState(() => _mappingPressed = false);
+          });
+          _showMappingPromptDialog();
+        },
+        child: AnimatedScale(
+          scale: _mappingPressed ? 0.85 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutBack,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            width: width,
+            height: height,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: _mappingPressed
+                    ? [
+                        accent.withValues(alpha: 0.45),
+                        accent.withValues(alpha: 0.22),
+                      ]
+                    : const [Color(0xFF35353C), Color(0xFF27272C)],
+              ),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: _mappingPressed
+                    ? accent
+                    : accent.withValues(alpha: 0.45),
+                width: _mappingPressed ? 1.8 : 1.3,
+              ),
+              boxShadow: _mappingPressed
+                  ? [
+                      BoxShadow(
+                        color: accent.withValues(alpha: 0.55),
+                        blurRadius: 12,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : const [
+                      BoxShadow(
+                        color: Colors.black87,
+                        blurRadius: 6,
+                        offset: Offset(0, 3),
+                      ),
+                    ],
+            ),
+            child: Center(
+              child: Icon(
+                Icons.code_rounded,
+                size: (height * 0.56).clamp(18.0, 24.0),
+                color: _mappingPressed ? Colors.white : accent,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String _buildMappingPromptText() {
+    return '''Si estás creando un proyecto o videojuego que requiera un mando Bluetooth, añade el siguiente mapeo oficial de EduPlay Pad a tu proyecto (usa los Players P1 a P6 que necesites junto a su color correspondiente para que se enlace automáticamente por Bluetooth HID):
+
+Mando 1 (P1) — Color: #38BDF8 (Celeste)
+• Up: W (0x1A)
+• Down: S (0x16)
+• Left: A (0x04)
+• Right: D (0x07)
+• A: J (0x0D)
+• B: K (0x0E)
+• X: L (0x0F)
+• Y: U (0x18)
+• LB: Q (0x14)
+• RB: E (0x08)
+• LT: 1 (0x1E)
+• RT: 2 (0x1F)
+• PAUSE / SELECT: 5 (0x22)
+• COIN: Backspace (0x2A)
+• START: Enter (0x28)
+
+Mando 2 (P2) — Color: #4ADE80 (Verde)
+• Up: Flecha Arriba / ↑ (0x52)
+• Down: Flecha Abajo / ↓ (0x51)
+• Left: Flecha Izquierda / ← (0x50)
+• Right: Flecha Derecha / → (0x4F)
+• A: Z (0x1D)
+• B: X (0x1B)
+• X: C (0x06)
+• Y: V (0x19)
+• LB: B (0x05)
+• RB: N (0x11)
+• LT: 3 (0x20)
+• RT: 4 (0x21)
+• PAUSE / SELECT: 6 (0x23)
+• COIN: Tab (0x2B)
+• START: Espacio (0x2C)
+
+Mando 3 (P3) — Color: #FBBF24 (Amarillo / Ámbar)
+• Up: T (0x17)
+• Down: G (0x0A)
+• Left: F (0x09)
+• Right: H (0x0B)
+• A: R (0x15)
+• B: Y (0x1C)
+• X: I (0x0C)
+• Y: O (0x12)
+• LB: P (0x13)
+• RB: M (0x10)
+• LT: 7 (0x24)
+• RT: 8 (0x25)
+• PAUSE / SELECT: 9 (0x26)
+• COIN: - (0x2D)
+• START: 0 (0x27)
+
+Mando 4 (P4) — Color: #F472B6 (Rosa)
+• Up: Numpad 8 (0x60)
+• Down: Numpad 5 (0x5D)
+• Left: Numpad 4 (0x5C)
+• Right: Numpad 6 (0x5E)
+• A: Numpad 1 (0x59)
+• B: Numpad 2 (0x5A)
+• X: Numpad 3 (0x5B)
+• Y: Numpad 0 (0x62)
+• LB: Numpad 7 (0x5F)
+• RB: Numpad 9 (0x61)
+• LT: Numpad * (0x55)
+• RT: Numpad + (0x57)
+• PAUSE / SELECT: Numpad - (0x56)
+• COIN: Numpad / (0x54)
+• START: Numpad Enter (0x58)
+
+Mando 5 (P5) — Color: #A78BFA (Violeta)
+• Up: [ (0x2F)
+• Down: ' (0x34)
+• Left: ; (0x33)
+• Right: \\ (0x31)
+• A: , (0x36)
+• B: . (0x37)
+• X: / (0x38)
+• Y: ] (0x30)
+• LB: - (0x2D)
+• RB: = (0x2E)
+• LT: ` (0x35)
+• RT: Caps Lock (0x39)
+• PAUSE / SELECT: Delete (0x4C)
+• COIN: Home (0x4A)
+• START: End (0x4D)
+
+Mando 6 (P6) — Color: #FB923C (Naranja)
+• Up: F1 (0x3A)
+• Down: F2 (0x3B)
+• Left: F3 (0x3C)
+• Right: F4 (0x3D)
+• A: F5 (0x3E)
+• B: F6 (0x3F)
+• X: F7 (0x40)
+• Y: F8 (0x41)
+• LB: F9 (0x42)
+• RB: F10 (0x43)
+• LT: F11 (0x44)
+• RT: F12 (0x45)
+• PAUSE / SELECT: Page Up (0x4B)
+• COIN: Page Down (0x4E)
+• START: Pause (0x48)''';
+  }
+
+  void _showMappingPromptDialog() {
+    if (!mounted) return;
+    bool copied = false;
+
+    final playersData = <({int number, String hex, Color color, String keys})>[
+      (
+        number: 1,
+        hex: '#38BDF8',
+        color: const Color(0xFF38BDF8),
+        keys:
+            'Up: W (0x1A) · Down: S (0x16) · Left: A (0x04) · Right: D (0x07)\n'
+            'A: J (0x0D) · B: K (0x0E) · X: L (0x0F) · Y: U (0x18)\n'
+            'LB: Q (0x14) · RB: E (0x08) · LT: 1 (0x1E) · RT: 2 (0x1F)\n'
+            'PAUSE/SELECT: 5 (0x22) · COIN: Backspace (0x2A) · START: Enter (0x28)',
+      ),
+      (
+        number: 2,
+        hex: '#4ADE80',
+        color: const Color(0xFF4ADE80),
+        keys:
+            'Up: ↑ (0x52) · Down: ↓ (0x51) · Left: ← (0x50) · Right: → (0x4F)\n'
+            'A: Z (0x1D) · B: X (0x1B) · X: C (0x06) · Y: V (0x19)\n'
+            'LB: B (0x05) · RB: N (0x11) · LT: 3 (0x20) · RT: 4 (0x21)\n'
+            'PAUSE/SELECT: 6 (0x23) · COIN: Tab (0x2B) · START: Espacio (0x2C)',
+      ),
+      (
+        number: 3,
+        hex: '#FBBF24',
+        color: const Color(0xFFFBBF24),
+        keys:
+            'Up: T (0x17) · Down: G (0x0A) · Left: F (0x09) · Right: H (0x0B)\n'
+            'A: R (0x15) · B: Y (0x1C) · X: I (0x0C) · Y: O (0x12)\n'
+            'LB: P (0x13) · RB: M (0x10) · LT: 7 (0x24) · RT: 8 (0x25)\n'
+            'PAUSE/SELECT: 9 (0x26) · COIN: - (0x2D) · START: 0 (0x27)',
+      ),
+      (
+        number: 4,
+        hex: '#F472B6',
+        color: const Color(0xFFF472B6),
+        keys:
+            'Up: Numpad 8 (0x60) · Down: Numpad 5 (0x5D) · Left: Numpad 4 (0x5C) · Right: Numpad 6 (0x5E)\n'
+            'A: Numpad 1 (0x59) · B: Numpad 2 (0x5A) · X: Numpad 3 (0x5B) · Y: Numpad 0 (0x62)\n'
+            'LB: Numpad 7 (0x5F) · RB: Numpad 9 (0x61) · LT: Numpad * (0x55) · RT: Numpad + (0x57)\n'
+            'PAUSE/SELECT: Numpad - (0x56) · COIN: Numpad / (0x54) · START: Numpad Enter (0x58)',
+      ),
+      (
+        number: 5,
+        hex: '#A78BFA',
+        color: const Color(0xFFA78BFA),
+        keys:
+            "Up: [ (0x2F) · Down: ' (0x34) · Left: ; (0x33) · Right: \\ (0x31)\n"
+            'A: , (0x36) · B: . (0x37) · X: / (0x38) · Y: ] (0x30)\n'
+            'LB: - (0x2D) · RB: = (0x2E) · LT: ` (0x35) · RT: Caps Lock (0x39)\n'
+            'PAUSE/SELECT: Delete (0x4C) · COIN: Home (0x4A) · START: End (0x4D)',
+      ),
+      (
+        number: 6,
+        hex: '#FB923C',
+        color: const Color(0xFFFB923C),
+        keys:
+            'Up: F1 (0x3A) · Down: F2 (0x3B) · Left: F3 (0x3C) · Right: F4 (0x3D)\n'
+            'A: F5 (0x3E) · B: F6 (0x3F) · X: F7 (0x40) · Y: F8 (0x41)\n'
+            'LB: F9 (0x42) · RB: F10 (0x43) · LT: F11 (0x44) · RT: F12 (0x45)\n'
+            'PAUSE/SELECT: Page Up (0x4B) · COIN: Page Down (0x4E) · START: Pause (0x48)',
+      ),
+    ];
+
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: Colors.white,
+              surfaceTintColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+              ),
+              titlePadding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+              contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+              actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+              title: Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFFEFF6FF),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(
+                      Icons.code_rounded,
+                      color: Color(0xFF1D4ED8),
+                      size: 22,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
                         Text(
-                          _useTopAuxAsExtraZ
-                              ? 'BOTON EXTRA'
-                              : (isPauseActive ? 'SELECT' : 'SELECT (PAUSA)'),
+                          'Mapeo Oficial P1–P6 · EduPlay Pad',
                           style: TextStyle(
-                            fontSize: (height * 0.16).clamp(7.5, 10.0),
-                            fontWeight: FontWeight.w700,
-                            color: isPauseActive ? pauseRed : Colors.white54,
-                            height: 1.05,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFF111827),
                           ),
                         ),
+                        SizedBox(height: 2),
+                        Text(
+                          'Prompt listo para integrar en tus videojuegos',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                            color: Color(0xFF6B7280),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 540,
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Divider(color: Color(0xFFE5E7EB), height: 14),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF3F4F6),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: const Color(0xFFE5E7EB)),
+                        ),
+                        child: const Text(
+                          'Si estás creando un proyecto que requiera un mando de videojuegos por Bluetooth, añade este prompt a tu código con el siguiente mapeo de botones para que se enlace automáticamente al conectar tu proyecto con EduPlay Pad. Utiliza los Players (P1–P6) que necesites junto a su color correspondiente:',
+                          style: TextStyle(
+                            fontSize: 12,
+                            height: 1.4,
+                            color: Color(0xFF1F2937),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      ...playersData.map(
+                        (p) => Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFFFAFAFA),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: p.color.withValues(alpha: 0.55),
+                              width: 1.2,
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 11,
+                                    height: 11,
+                                    decoration: BoxDecoration(
+                                      color: p.color,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 7),
+                                  Text(
+                                    'Mando ${p.number} (P${p.number})',
+                                    style: const TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFF111827),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: p.color.withValues(alpha: 0.16),
+                                      borderRadius: BorderRadius.circular(5),
+                                    ),
+                                    child: Text(
+                                      p.hex,
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontWeight: FontWeight.w700,
+                                        color: Color(0xFF1F2937),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 5),
+                              Text(
+                                p.keys,
+                                style: const TextStyle(
+                                  fontSize: 11.2,
+                                  height: 1.4,
+                                  color: Color(0xFF374151),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  style: TextButton.styleFrom(
+                    foregroundColor: const Color(0xFF4B5563),
+                  ),
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text(
+                    'Cerrar',
+                    style: TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                ),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: copied
+                        ? const Color(0xFF16A34A)
+                        : const Color(0xFF1D4ED8),
+                    foregroundColor: Colors.white,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 10,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  onPressed: () async {
+                    HapticFeedback.mediumImpact();
+                    await Clipboard.setData(
+                      ClipboardData(text: _buildMappingPromptText()),
+                    );
+                    setDialogState(() {
+                      copied = true;
+                    });
+                  },
+                  icon: Icon(
+                    copied ? Icons.check_rounded : Icons.copy_rounded,
+                    size: 17,
+                  ),
+                  label: Text(
+                    copied ? 'Texto copiado' : 'Copiar texto',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildShareAppButton({required double width, required double height}) {
+    final accent = _currentMap.accentColor;
+
+    return Tooltip(
+      message: 'Compartir EduPlay Pad',
+      child: Listener(
+        behavior: HitTestBehavior.opaque,
+        onPointerDown: (_) {
+          HapticFeedback.lightImpact();
+          _sharePulseTimer?.cancel();
+          setState(() => _sharePressed = true);
+          _sharePulseTimer = Timer(const Duration(milliseconds: 170), () {
+            if (!mounted) return;
+            setState(() => _sharePressed = false);
+          });
+          _shareApplication();
+        },
+        child: AnimatedScale(
+          scale: _sharePressed ? 0.85 : 1.0,
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutBack,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            width: width,
+            height: height,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: _sharePressed
+                    ? [
+                        accent.withValues(alpha: 0.45),
+                        accent.withValues(alpha: 0.22),
+                      ]
+                    : const [Color(0xFF35353C), Color(0xFF27272C)],
+              ),
+              borderRadius: BorderRadius.circular(9),
+              border: Border.all(
+                color: _sharePressed ? accent : accent.withValues(alpha: 0.45),
+                width: _sharePressed ? 1.8 : 1.3,
+              ),
+              boxShadow: _sharePressed
+                  ? [
+                      BoxShadow(
+                        color: accent.withValues(alpha: 0.55),
+                        blurRadius: 12,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : const [
+                      BoxShadow(
+                        color: Colors.black87,
+                        blurRadius: 6,
+                        offset: Offset(0, 3),
+                      ),
+                    ],
+            ),
+            child: Center(
+              child: Icon(
+                Icons.share_rounded,
+                size: (height * 0.54).clamp(17.0, 23.0),
+                color: _sharePressed ? Colors.white : accent,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _shareApplication() async {
+    try {
+      await _hidChannel.invokeMethod('shareApp');
+    } catch (_) {}
+  }
+
+  Future<void> _openPlayStoreAndMarkRated() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(_prefHasRatedApp, true);
+    } catch (_) {}
+    try {
+      await _hidChannel.invokeMethod('openPlayStore');
+    } catch (_) {}
+  }
+
+  void _showRateAppDialog() {
+    if (!mounted) return;
+    int selectedStars = 5;
+
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Calificar EduPlay Pad',
+      barrierColor: Colors.black.withValues(alpha: 0.65),
+      transitionDuration: const Duration(milliseconds: 340),
+      pageBuilder: (ctx, animation, secondaryAnimation) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final ratingLabel = switch (selectedStars) {
+              1 => '¡Gracias! Ayúdanos a mejorar',
+              2 => '¡Podemos hacerlo aún mejor!',
+              3 => '¡Gracias por tu apoyo!',
+              4 => '¡Genial! Casi perfecto',
+              _ => '¡Increíble! Gracias por tu 5 estrellas',
+            };
+
+            return Center(
+              child: Material(
+                color: Colors.transparent,
+                child: Container(
+                  width: 390,
+                  margin: const EdgeInsets.symmetric(horizontal: 20),
+                  decoration: BoxDecoration(
+                    color: Colors.white,
+                    borderRadius: BorderRadius.circular(22),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFFEC4899).withValues(alpha: 0.30),
+                        blurRadius: 24,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(22),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        // Encabezado vibrante con degradado
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 14,
+                          ),
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                Color(0xFF6366F1),
+                                Color(0xFFEC4899),
+                                Color(0xFFF59E0B),
+                              ],
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  color: Colors.white.withValues(alpha: 0.22),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: const Icon(
+                                  Icons.star_rounded,
+                                  color: Color(0xFFFEF08A),
+                                  size: 26,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              const Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      '¿Te gusta EduPlay Pad?',
+                                      style: TextStyle(
+                                        fontSize: 16.5,
+                                        fontWeight: FontWeight.w800,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                    SizedBox(height: 2),
+                                    Text(
+                                      'Tu calificación nos ayuda a seguir creciendo',
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                        color: Colors.white,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+
+                        // Selector interactivo de 5 estrellas con animacion
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 16, 20, 14),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: List.generate(5, (index) {
+                                  final starIndex = index + 1;
+                                  final isFilled = starIndex <= selectedStars;
+                                  return GestureDetector(
+                                    onTap: () {
+                                      HapticFeedback.lightImpact();
+                                      setDialogState(() {
+                                        selectedStars = starIndex;
+                                      });
+                                    },
+                                    child: AnimatedScale(
+                                      scale: isFilled ? 1.15 : 0.92,
+                                      duration: const Duration(
+                                        milliseconds: 180,
+                                      ),
+                                      curve: Curves.elasticOut,
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 4,
+                                        ),
+                                        child: Icon(
+                                          isFilled
+                                              ? Icons.star_rounded
+                                              : Icons.star_outline_rounded,
+                                          size: 38,
+                                          color: isFilled
+                                              ? const Color(0xFFF59E0B)
+                                              : const Color(0xFFD1D5DB),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }),
+                              ),
+                              const SizedBox(height: 8),
+                              AnimatedSwitcher(
+                                duration: const Duration(milliseconds: 180),
+                                child: Text(
+                                  ratingLabel,
+                                  key: ValueKey<int>(selectedStars),
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                    color: Color(0xFF4F46E5),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  TextButton(
+                                    onPressed: () => Navigator.of(ctx).pop(),
+                                    child: const Text(
+                                      'Más tarde',
+                                      style: TextStyle(
+                                        color: Color(0xFF6B7280),
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  ElevatedButton.icon(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFF10B981),
+                                      foregroundColor: Colors.white,
+                                      elevation: 2,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 16,
+                                        vertical: 10,
+                                      ),
+                                      shape: RoundedRectangleBorder(
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                    ),
+                                    onPressed: () {
+                                      HapticFeedback.mediumImpact();
+                                      Navigator.of(ctx).pop();
+                                      _openPlayStoreAndMarkRated();
+                                    },
+                                    icon: const Icon(
+                                      Icons.thumb_up_alt_rounded,
+                                      size: 16,
+                                    ),
+                                    label: const Text(
+                                      'Calificar en Play Store',
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+      transitionBuilder: (ctx, animation, secondaryAnimation, child) {
+        final curved = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutBack,
+        );
+        return FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(scale: curved, child: child),
+        );
+      },
+    );
+  }
+
+  void _showPrivacyPolicyDialog() {
+    if (!mounted) return;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (ctx) {
+        return AlertDialog(
+          backgroundColor: Colors.white,
+          surfaceTintColor: Colors.white,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
+          contentPadding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+          title: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.verified_user_rounded,
+                  color: Color(0xFF1D4ED8),
+                  size: 24,
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      'Política de Privacidad',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFF111827),
+                      ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      'EduPlay Pad (com.eduplay.pad) · EduProjects BO',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w500,
+                        color: Color(0xFF6B7280),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Divider(color: Color(0xFFE5E7EB), height: 16),
+                  _buildPrivacySection(
+                    title: '1. Información General y Responsable',
+                    body:
+                        'EduPlay Pad es una aplicación desarrollada por EduProjects BO diseñada para convertir tu dispositivo Android en un mando inalámbrico mediante Bluetooth HID (Human Interface Device) compatible con proyectores, computadoras, TV Box y consolas con soporte multimando (P1 a P6). Esta política describe de forma transparente cómo se manejan los permisos y datos del dispositivo en cumplimiento con las políticas vigentes de Google Play.',
+                  ),
+                  _buildPrivacySection(
+                    title: '2. Recopilación y Almacenamiento de Datos',
+                    body:
+                        'EduPlay Pad NO recopila, almacena en servidores externos, vende ni comparte datos personales identificables del usuario (como nombre, correo electrónico, número de teléfono, contactos, fotografías, audios o ubicación GPS).\n'
+                        '• Almacenamiento local exclusivo: La aplicación guarda únicamente en la memoria interna local del dispositivo (SharedPreferences) la dirección MAC del último dispositivo Bluetooth host vinculado para facilitar la reconexión automática al abrir la app. Este dato permanece siempre en tu teléfono y nunca se transmite a terceros.',
+                  ),
+                  _buildPrivacySection(
+                    title: '3. Uso Detallado de Permisos de Android',
+                    body:
+                        'Para ofrecer la conectividad Bluetooth HID en Android 9 y versiones superiores (incluyendo Android 12+), la aplicación solicita únicamente los permisos estrictamente necesarios:\n'
+                        '• Bluetooth (BLUETOOTH, BLUETOOTH_ADMIN, BLUETOOTH_CONNECT, BLUETOOTH_ADVERTISE, BLUETOOTH_SCAN con bandera neverForLocation): Se utilizan exclusivamente para registrar el perfil BluetoothHidDevice (subclase genérica SUBCLASS1_NONE para máxima compatibilidad entre fabricantes), consultar dispositivos ya vinculados, hacer visible el teléfono cuando el usuario lo solicita, reconectar automáticamente al último host y enviar reportes HID locales de 8 bytes con las pulsaciones del mando.\n'
+                        '• Ubicación en Android 9 a 11 (ACCESS_FINE_LOCATION y ACCESS_COARSE_LOCATION): Exigidos por el sistema operativo Android en API 28–30 como requisito técnico para acceder al adaptador Bluetooth y a dispositivos vinculados. La app NO obtiene, registra ni rastrea tu ubicación física ni coordenadas GPS. En Android 12+ (API 31+) se declara explícitamente neverForLocation.\n'
+                        '• Servicio en Primer Plano (FOREGROUND_SERVICE, FOREGROUND_SERVICE_CONNECTED_DEVICE) y Notificaciones (POST_NOTIFICATIONS): Utilizados por HidForegroundService para mantener viva y estable la conexión Bluetooth HID aunque se minimice la app o se apague brevemente la pantalla, mostrando una notificación persistente con botón directo "Desconectar" para que el usuario tenga control total en todo momento.\n'
+                        '• Vibración (VIBRATE): Empleado únicamente para brindar respuesta háptica táctil de baja latencia al pulsar los botones del mando.',
+                  ),
+                  _buildPrivacySection(
+                    title: '4. Publicidad y Servicios de Terceros',
+                    body:
+                        'La aplicación dispone de un espacio inferior para banner publicitario destinado a apoyar el mantenimiento gratuito del proyecto. Cuando se muestren anuncios provistos por redes certificadas (como Google AdMob), dichos proveedores pueden procesar el Identificador de Publicidad de Android e información técnica no personal del dispositivo de acuerdo con las Políticas de Privacidad de Google. El usuario puede limitar o restablecer su identificador de publicidad en cualquier momento desde Ajustes > Google > Anuncios en su dispositivo Android.',
+                  ),
+                  _buildPrivacySection(
+                    title: '5. Seguridad, Transmisión Local y Uso Educativo',
+                    body:
+                        'Toda la comunicación del mando se realiza directamente punto a punto mediante Bluetooth local entre el teléfono móvil y el dispositivo receptor (proyector, PC o TV), sin intermediación de servidores remotos. La aplicación no requiere creación de cuentas, no contiene chats ni compras integradas y está orientada a un entorno seguro y educativo.',
+                  ),
+                  _buildPrivacySection(
+                    title: '6. Control y Derechos del Usuario',
+                    body:
+                        '• Puedes desconectar la sesión Bluetooth HID en cualquier momento desde el menú Bluetooth de la app o pulsando "Desconectar" en la notificación persistente.\n'
+                        '• Puedes revocar cualquiera de los permisos concedidos desde los Ajustes del sistema Android.\n'
+                        '• Puedes eliminar la dirección local del último dispositivo conectado borrando los datos de la aplicación o desinstalándola.',
+                  ),
+                  _buildPrivacySection(
+                    title: '7. Actualizaciones y Contacto',
+                    body:
+                        'EduProjects BO podrá actualizar esta Política de Privacidad para reflejar mejoras técnicas o cambios normativos de Google Play. Cualquier actualización estará siempre disponible dentro de este aviso en la aplicación y en la ficha oficial de Google Play Store.',
                   ),
                 ],
               ),
             ),
           ),
-        ),
+          actions: [
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: const Color(0xFF1D4ED8),
+                foregroundColor: Colors.white,
+                elevation: 0,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 20,
+                  vertical: 10,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(10),
+                ),
+              ),
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text(
+                'Entendido',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildPrivacySection({required String title, required String body}) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w800,
+              color: Color(0xFF111827),
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            body,
+            style: const TextStyle(
+              fontSize: 12,
+              height: 1.45,
+              color: Color(0xFF374151),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -1577,35 +2963,43 @@ class _GamePadScreenState extends State<GamePadScreen>
     required bool leftSide,
     required double width,
     required double height,
+    double outerAlignOffset = 0.0,
   }) {
     final btnWidth = (width * 0.45).clamp(80.0, 175.0);
     final btnHeight = (height * 0.88).clamp(44.0, 74.0);
+    final innerGap = (width * 0.04).clamp(8.0, 18.0);
 
     final firstAction = leftSide ? PadAction.lt : PadAction.rb;
     final firstLabel = leftSide ? 'LT' : 'RB';
     final secondAction = leftSide ? PadAction.lb : PadAction.rt;
     final secondLabel = leftSide ? 'LB' : 'RT';
 
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-      children: [
-        _buildHoldButton(
-          action: firstAction,
-          label: firstLabel,
-          subLabel: _currentMap.labelFor(firstAction),
-          width: btnWidth,
-          height: btnHeight,
-          borderRadius: 16,
-        ),
-        _buildHoldButton(
-          action: secondAction,
-          label: secondLabel,
-          subLabel: _currentMap.labelFor(secondAction),
-          width: btnWidth,
-          height: btnHeight,
-          borderRadius: 16,
-        ),
-      ],
+    return Transform.translate(
+      offset: Offset(leftSide ? -outerAlignOffset : outerAlignOffset, 0),
+      child: Row(
+        mainAxisAlignment: leftSide
+            ? MainAxisAlignment.start
+            : MainAxisAlignment.end,
+        children: [
+          _buildHoldButton(
+            action: firstAction,
+            label: firstLabel,
+            subLabel: _currentMap.labelFor(firstAction),
+            width: btnWidth,
+            height: btnHeight,
+            borderRadius: 16,
+          ),
+          SizedBox(width: innerGap),
+          _buildHoldButton(
+            action: secondAction,
+            label: secondLabel,
+            subLabel: _currentMap.labelFor(secondAction),
+            width: btnWidth,
+            height: btnHeight,
+            borderRadius: 16,
+          ),
+        ],
+      ),
     );
   }
 
@@ -1636,24 +3030,19 @@ class _GamePadScreenState extends State<GamePadScreen>
     final pauseRed = const Color(0xFFEF4444);
     final isBlinkingPause = isPauseStyle && _isPaused;
 
-    Color borderColor;
-    List<Color> gradientColors;
-
-    if (isBlinkingPause) {
-      final glowColor = _pauseBlinkOn ? pauseRed : const Color(0xFF7F1D1D);
-      borderColor = glowColor;
-      gradientColors = _pauseBlinkOn
-          ? [
-              pauseRed.withValues(alpha: 0.60),
-              const Color(0xFF991B1B).withValues(alpha: 0.40),
-            ]
-          : const [Color(0xFF3B1D22), Color(0xFF221316)];
-    } else {
-      borderColor = isPressed ? accent : const Color(0xFF45454E);
-      gradientColors = isPressed
-          ? [accent.withValues(alpha: 0.42), accent.withValues(alpha: 0.22)]
-          : const [Color(0xFF35353C), Color(0xFF27272C)];
-    }
+    final borderColor = isBlinkingPause
+        ? (_pauseBlinkOn ? pauseRed : const Color(0xFF7F1D1D))
+        : (isPressed ? accent : const Color(0xFF45454E));
+    final gradientColors = isBlinkingPause
+        ? (_pauseBlinkOn
+              ? [
+                  pauseRed.withValues(alpha: 0.60),
+                  const Color(0xFF991B1B).withValues(alpha: 0.40),
+                ]
+              : const [Color(0xFF3B1D22), Color(0xFF221316)])
+        : (isPressed
+              ? [accent.withValues(alpha: 0.42), accent.withValues(alpha: 0.22)]
+              : const [Color(0xFF35353C), Color(0xFF27272C)]);
 
     final displayLabel = (isBlinkingPause && _pauseBlinkOn)
         ? 'EN  PAUSA'
@@ -1781,15 +3170,11 @@ class _GamePadScreenState extends State<GamePadScreen>
                     children: [
                       if (icon != null) ...[
                         Icon(
-                          (isBlinkingPause && _pauseBlinkOn)
-                              ? Icons.pause_circle_filled
-                              : icon,
+                          icon,
                           size: height * 0.34,
-                          color: isBlinkingPause
-                              ? (_pauseBlinkOn ? Colors.white : pauseRed)
-                              : (isPressed
-                                    ? Colors.white
-                                    : const Color(0xFFD4D4DC)),
+                          color: isPressed
+                              ? Colors.white
+                              : const Color(0xFFD4D4DC),
                         ),
                         const SizedBox(width: 4),
                       ],
@@ -1801,11 +3186,9 @@ class _GamePadScreenState extends State<GamePadScreen>
                             style: TextStyle(
                               fontSize: (height * 0.29).clamp(10.5, 19.0),
                               fontWeight: FontWeight.w800,
-                              color: isBlinkingPause
-                                  ? (_pauseBlinkOn ? Colors.white : pauseRed)
-                                  : (isPressed
-                                        ? Colors.white
-                                        : const Color(0xFFE4E4EC)),
+                              color: isPressed
+                                  ? Colors.white
+                                  : const Color(0xFFE4E4EC),
                               letterSpacing: 0.5,
                               height: 1.05,
                             ),
@@ -1816,9 +3199,7 @@ class _GamePadScreenState extends State<GamePadScreen>
                               style: TextStyle(
                                 fontSize: (height * 0.16).clamp(8.0, 10.5),
                                 fontWeight: FontWeight.w600,
-                                color: isBlinkingPause
-                                    ? (_pauseBlinkOn ? Colors.white : pauseRed)
-                                    : (isPressed ? accent : Colors.white38),
+                                color: isPressed ? accent : Colors.white38,
                                 height: 1.05,
                               ),
                             ),
@@ -1838,162 +3219,191 @@ class _GamePadScreenState extends State<GamePadScreen>
   Widget _buildCenterConsoleHub(double width, double height) {
     final accent = _currentMap.accentColor;
     final btnSize = (width * 0.34).clamp(44.0, 64.0);
+    final bottomLift = (height * 0.14).clamp(34.0, 56.0);
 
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        // Indicador estilo mando consola
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            color: const Color(0xFF232329),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: Colors.white10),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black54,
-                blurRadius: 8,
-                offset: Offset(0, 4),
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomLift),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          // Indicador estilo mando consola (icono mas grande sin agrandar tarjeta ni texto)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF232329),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: Colors.white10),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black54,
+                  blurRadius: 8,
+                  offset: Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.sports_esports_rounded,
+                  color: accent,
+                  size: (btnSize * 0.74).clamp(30.0, 42.0),
+                ),
+                const SizedBox(height: 1),
+                Text(
+                  'JUGADOR $_selectedPlayer',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    color: accent,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(height: height * 0.035),
+
+          // Botones centrales independientes (PAUSE y START)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              _buildHoldButton(
+                buttonId: 'center_select',
+                action: PadAction.select,
+                label: 'PAUSE',
+                subLabel: _currentMap.labelFor(PadAction.select),
+                width: btnSize,
+                height: btnSize,
+                borderRadius: 15,
+                isPauseStyle: true,
+                onCustomTap: _togglePauseIndicator,
+              ),
+              _buildHoldButton(
+                buttonId: 'center_start',
+                action: PadAction.start,
+                label: 'START',
+                subLabel: _currentMap.labelFor(PadAction.start),
+                width: btnSize,
+                height: btnSize,
+                borderRadius: 15,
               ),
             ],
           ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.sports_esports_rounded,
-                color: accent,
-                size: (btnSize * 0.56).clamp(22.0, 32.0),
-              ),
-              const SizedBox(height: 2),
-              Text(
-                'JUGADOR $_selectedPlayer',
-                style: TextStyle(
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w800,
-                  color: accent,
-                  letterSpacing: 0.8,
+          SizedBox(height: height * 0.028),
+
+          // Boton rapido central para alternar D-PAD <-> JOYSTICK con animacion atractiva
+          Listener(
+            onPointerDown: (_) {
+              _toggleLeftMode(
+                _leftMode == LeftControlMode.dpad
+                    ? LeftControlMode.joystick
+                    : LeftControlMode.dpad,
+              );
+            },
+            child: AnimatedScale(
+              scale: _modePulse ? 1.10 : 1.0,
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.elasticOut,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: _modePulse
+                      ? accent.withValues(alpha: 0.28)
+                      : const Color(0xFF28282F),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: _modePulse ? accent : accent.withValues(alpha: 0.35),
+                    width: _modePulse ? 1.7 : 1.2,
+                  ),
+                  boxShadow: _modePulse
+                      ? [
+                          BoxShadow(
+                            color: accent.withValues(alpha: 0.50),
+                            blurRadius: 14,
+                            spreadRadius: 1,
+                          ),
+                        ]
+                      : null,
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      AnimatedRotation(
+                        turns: _modeIconTurns,
+                        duration: const Duration(milliseconds: 280),
+                        curve: Curves.easeOutBack,
+                        child: Icon(
+                          Icons.swap_horiz_rounded,
+                          color: _modePulse ? Colors.white : accent,
+                          size: 16,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 180),
+                        child: Text(
+                          _leftMode == LeftControlMode.dpad
+                              ? 'MODO: D-PAD'
+                              : 'MODO: STICK',
+                          key: ValueKey<LeftControlMode>(_leftMode),
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            color: _modePulse ? Colors.white : Colors.white70,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
-            ],
+            ),
           ),
-        ),
-        SizedBox(height: height * 0.04),
+          const SizedBox(height: 8),
+          // Marca centrada inferior
+          const Text(
+            'EduProjects BO',
+            maxLines: 1,
+            softWrap: false,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 10.0,
+              fontWeight: FontWeight.w600,
+              color: Color(0xFF9E9E9E),
+              letterSpacing: 0.4,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
-        // Botones centrales estilo imagen (Ventanas = SELECT, Menu = START)
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-          children: [
-            _buildHoldButton(
-              buttonId: 'center_select',
-              action: PadAction.select,
-              label: 'SELECT',
-              subLabel: _currentMap.labelFor(PadAction.select),
-              width: btnSize,
-              height: btnSize,
-              borderRadius: 15,
-              isPauseStyle: true,
-              onCustomTap: () {
-                _togglePauseIndicator();
-              },
-            ),
-            _buildHoldButton(
-              buttonId: 'center_start',
-              action: PadAction.start,
-              label: 'START',
-              subLabel: _currentMap.labelFor(PadAction.start),
-              width: btnSize,
-              height: btnSize,
-              borderRadius: 15,
-            ),
-          ],
-        ),
-        SizedBox(height: height * 0.04),
+  Widget _buildBottomAdBanner(double screenW, double screenH) {
+    if (!_isBannerLoaded || _bannerAd == null) {
+      return const SizedBox.shrink();
+    }
+    final adWidth = _bannerAd!.size.width.toDouble();
+    final adHeight = _bannerAd!.size.height.toDouble();
+    final maxAllowedWidth = screenW * 0.44;
+    final maxAllowedHeight = screenH * 0.14;
 
-        // Boton rapido central para alternar D-PAD <-> JOYSTICK con un toque
-        Listener(
-          onPointerDown: (_) {
-            _toggleLeftMode(
-              _leftMode == LeftControlMode.dpad
-                  ? LeftControlMode.joystick
-                  : LeftControlMode.dpad,
-            );
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: const Color(0xFF28282F),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: accent.withValues(alpha: 0.35)),
-            ),
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.swap_horiz_rounded, color: accent, size: 16),
-                  const SizedBox(width: 4),
-                  Text(
-                    _leftMode == LeftControlMode.dpad
-                        ? 'MODO: D-PAD'
-                        : 'MODO: STICK',
-                    style: const TextStyle(
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w700,
-                      color: Colors.white70,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        // Texto de autor / creditos en dos lineas abajo del boton MODO (ambas lineas con el mismo tamano de fuente)
-        SizedBox(
-          width: width,
-          height: 26,
-          child: OverflowBox(
-            minWidth: 0,
-            maxWidth: width * 1.85,
-            minHeight: 0,
-            maxHeight: 30,
-            child: const FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    'EduPlay Pad for EduPlays',
-                    maxLines: 1,
-                    softWrap: false,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w500,
-                      color: Color(0xFF9E9E9E),
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                  SizedBox(height: 1),
-                  Text(
-                    'Prof. Luis Choque — EduProjects BO',
-                    maxLines: 1,
-                    softWrap: false,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF9E9E9E),
-                      letterSpacing: 0.3,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: math.max(adWidth, maxAllowedWidth),
+        maxHeight: math.max(adHeight, maxAllowedHeight),
+      ),
+      child: SizedBox(
+        width: adWidth,
+        height: adHeight,
+        child: AdWidget(ad: _bannerAd!),
+      ),
     );
   }
 
@@ -2616,5 +4026,57 @@ class _JoystickBasePainter extends CustomPainter {
   bool shouldRepaint(covariant _JoystickBasePainter oldDelegate) {
     return oldDelegate.isActive != isActive ||
         oldDelegate.accentColor != accentColor;
+  }
+}
+
+// =============================================================================
+// CUSTOM PAINTER: ONDA EXPANSIVA DE COLOR AL SELECCIONAR JUGADOR (P1..P6)
+// =============================================================================
+class _PlayerShockwavePainter extends CustomPainter {
+  final double progress;
+  final Color color;
+
+  const _PlayerShockwavePainter({required this.progress, required this.color});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width * 0.5, size.height * 0.5);
+    final maxRadius = math.sqrt(
+      size.width * size.width + size.height * size.height,
+    );
+    final eased = Curves.easeOutCubic.transform(progress);
+    final radius = maxRadius * 0.65 * eased;
+    final fade = (1.0 - progress).clamp(0.0, 1.0);
+
+    // Anillo principal luminoso expansivo
+    final ringPaint = Paint()
+      ..color = color.withValues(alpha: 0.65 * fade)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = (18.0 * fade).clamp(2.0, 18.0)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);
+    canvas.drawCircle(center, radius, ringPaint);
+
+    // Segundo anillo interior mas fino para efecto de explosion limpia
+    final innerRadius = radius * 0.72;
+    if (innerRadius > 8) {
+      final innerPaint = Paint()
+        ..color = Colors.white.withValues(alpha: 0.45 * fade)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = (4.0 * fade).clamp(1.0, 4.0);
+      canvas.drawCircle(center, innerRadius, innerPaint);
+    }
+
+    // Resplandor perimetral del borde de pantalla en el color del jugador
+    final borderPaint = Paint()
+      ..color = color.withValues(alpha: 0.55 * fade)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 6.0 * fade
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6);
+    canvas.drawRect(Offset.zero & size, borderPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _PlayerShockwavePainter oldDelegate) {
+    return oldDelegate.progress != progress || oldDelegate.color != color;
   }
 }
